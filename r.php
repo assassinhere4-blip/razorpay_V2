@@ -122,6 +122,9 @@ final class RazorpayCheckoutSession
             throw new InvalidArgumentException('proxy is required');
         }
 
+        // Accept optional scheme prefix (e.g. http://host:port:user:pass) cleanly
+        $proxy = preg_replace('#^https?://#i', '', $proxy) ?? $proxy;
+
         $parts = explode(':', $proxy, 4);
         if (count($parts) < 2) {
             throw new InvalidArgumentException('proxy must be host:port or host:port:user:pass');
@@ -833,16 +836,26 @@ final class RazorpayCheckoutSession
         try {
             $url = self::PREFERENCES_URL . '?' . $this->checkoutEntityQuery();
 
+            $resources = [
+                'checkout_version_config', 'merchant', 'merchant_features', 'gst',
+                'downtime', 'customer', 'customer_tokens', 'truecaller', 'methods',
+                'experiments', 'offers', 'checkout_config', 'order', 'invoice',
+                'buyer_protection', 'ads_slot_config', 'ads_slot_configs', 'ads',
+                'intl_preferences', 'paywithpartner',
+            ];
             $payload = [
-                'query'        => [
-                    ['resource' => 'intl_config'],
-                    ['resource' => 'paywithpartner'],
-                ],
+                'query'        => array_map(static fn (string $r): array => ['resource' => $r], $resources),
                 'query_params' => $this->buildPreferencesQueryParams(),
                 'action'       => 'get',
             ];
 
-            $body = $this->requestJson('POST', $url, $this->checkoutApiHeaders(true), $payload);
+            $headers = $this->checkoutApiHeaders(true);
+            $prefill = $this->tokens['prefill_data_v1'] ?? '';
+            if ($prefill !== '') {
+                $headers[] = 'prefill-data-v1: ' . $prefill;
+            }
+
+            $body = $this->requestJson('POST', $url, $headers, $payload);
             $data = json_decode($body, true, 512);
 
             if (!is_array($data)) {
@@ -900,10 +913,12 @@ final class RazorpayCheckoutSession
         // .razorpay.com — curl sends BOTH = duplicate cookie = WAF 403.
         $this->deduplicateCookieJar();
 
-        // Real Chrome payment create URL: ?session_token=...&keyless_header=...
-        // session_token goes in BOTH the URL query AND the x-session-token header.
-        // checkoutAuthQuery() returns: session_token + keyless_header (+ key_id if present)
-        $url               = self::PAYMENT_CREATE . '?' . $this->checkoutAuthQuery();
+        // Real browser payment create URL: ?x_entity_id=order_...&session_token=...&keyless_header=...
+        $extraQuery = [];
+        if (!empty($this->tokens['order_id'])) {
+            $extraQuery['x_entity_id'] = $this->tokens['order_id'];
+        }
+        $url               = self::PAYMENT_CREATE . '?' . $this->checkoutAuthQuery($extraQuery);
         $includeCheckoutId = false;
         $body              = $this->buildPaymentCreateBody($includeCheckoutId);
 
@@ -1561,21 +1576,22 @@ final class RazorpayCheckoutSession
             'contact'                    => $this->tokens['contact'],
             'email'                      => $this->tokens['email'],
             'currency'                   => $this->orderCurrency(),
+            '_[integration]'             => 'payment_pages',
             '_[checkout_id]'            => $checkoutId,
             '_[device.id]'              => $deviceId,
             '_[library]'                => 'checkoutjs',
-            '_[library_src]'            => 'no-src',
-            '_[current_script_src]'     => 'no-src',
+            '_[library_src]'            => 'v2-entry.modern.js',
+            '_[current_script_src]'     => 'v2-entry.modern.js',
             '_[platform]'               => 'browser',
+            '_[env]'                    => '',
             '_[is_magic_script]'        => 'false',
             '_[os]'                     => 'windows',
             '_[referer]'                => $this->paymentReferer,
             '_[shield][fhash]'          => $fhash,
             '_[shield][tz]'             => $shieldTz,
             '_[device_id]'              => $deviceId,
-            '_[build]'                  => $this->tokens['build_number'] ?? '26589118452',
-            '_[request_index]'          => '0',  // Chrome starts at 0 on first payment attempt
-            '_[feat]'                   => '',   // Real checkout.js always sends this (empty on first request)
+            '_[build]'                  => $this->tokens['build_number'] ?? '49342394029',
+            '_[request_index]'          => '0',
             'amount'                    => (string) ($this->tokens['order_amount'] ?? $this->amountPaise),
             'order_id'                  => $this->tokens['order_id'] ?? '',
             'user_risk_providers_token' => $riskToken,
@@ -1595,11 +1611,7 @@ final class RazorpayCheckoutSession
         }
 
         $plId = trim($this->tokens['payment_link_id'] ?? '');
-        // Only send payment_link_id for ppl_ (Payment Page) sites.
-        // pl_ (Payment Link) sites — pages.razorpay.com/pl_* — crash with HTTP 400
-        // SERVER_ERROR when payment_link_id is present in the payment body.
-        // Real checkout.js does NOT send payment_link_id for pl_ payment links.
-        if ($plId !== '' && str_starts_with($plId, 'ppl_')) {
+        if ($plId !== '') {
             $meta['payment_link_id'] = $plId;
         }
 
@@ -1942,17 +1954,29 @@ final class RazorpayCheckoutSession
 
     private function checkoutPublicUrl(bool $withSessionToken): string
     {
-        // Razorpay checkout.js minified builds use "prod", not "production".
-        // Fallback: "prod" for live sites (checkout.js auto-detects in real browser).
-        $trafficEnv = $this->tokens['traffic_env'] ?? 'prod';
-        $params = [
-            'traffic_env'        => $trafficEnv,
-            'build'              => $this->tokens['commit_hash'] ?? '',
-            'build_v1'           => $this->tokens['build_v1'] ?? '',
-            'checkout_v2'        => '1',
-            'new_session'        => '1',
-            'unified_session_id' => $this->tokens['unified_session_id'] ?? '',
-        ];
+        $trafficEnv = $this->tokens['traffic_env'] ?? 'production';
+        $params = [];
+
+        $kh = trim($this->tokens['keyless_header'] ?? '');
+        if ($kh !== '') {
+            $params['keyless_header'] = $kh;
+        }
+
+        $params['traffic_env'] = $trafficEnv;
+        $params['build']       = $this->tokens['commit_hash'] ?? '';
+        $params['checkout_v2'] = '1';
+        $params['new_session'] = '1';
+
+        $runId = trim((string) ($this->tokens['build_number'] ?? ''));
+        if ($runId !== '') {
+            $params['run_id'] = $runId;
+        }
+
+        if (!empty($this->tokens['rzp_device_id'])) {
+            $params['rzp_device_id'] = $this->tokens['rzp_device_id'];
+        }
+
+        $params['unified_session_id'] = $this->tokens['unified_session_id'] ?? '';
 
         if ($withSessionToken && !empty($this->tokens['session_token'])) {
             $params['session_token'] = $this->tokens['session_token'];
@@ -2013,29 +2037,12 @@ final class RazorpayCheckoutSession
 
     private function checkoutApiFormHeaders(): array
     {
-        // x-razorpay-trackid: UUID generated once per checkout session by real browser
-        $trackId = $this->tokens['rzp_track_id'] ?? '';
-        if ($trackId === '') {
-            $trackId = sprintf(
-                '%04x%04x-%04x-%04x-%04x-%04x%04x%04x',
-                mt_rand(0, 0xffff), mt_rand(0, 0xffff),
-                mt_rand(0, 0xffff),
-                mt_rand(0, 0x0fff) | 0x4000,
-                mt_rand(0, 0x3fff) | 0x8000,
-                mt_rand(0, 0xffff), mt_rand(0, 0xffff), mt_rand(0, 0xffff)
-            );
-            $this->tokens['rzp_track_id'] = $trackId;
-        }
-
-        // Real Chrome payment create XHR header order (from browser devtools trace):
-        // Referer = full checkout/public iframe URL (not just the domain root)
-        // The WAF validates Referer as proof request comes from inside the checkout iframe.
-        $referer = $this->checkoutPublicUrl(false); // iframe URL without session_token
+        // checkout/public replaces location.search via history.replaceState to include session_token.
+        $referer = $this->checkoutPublicUrl(true);
 
         $p = $this->profile;
-        // Return headers in exact Chrome 117+ order for payment create XHR
         return [
-            'Accept: application/json, text/plain, */*',
+            'Accept: */*',
             'Accept-Language: ' . $p['accept_language'],
             'Content-type: application/x-www-form-urlencoded',
             'Origin: https://api.razorpay.com',
@@ -2047,10 +2054,6 @@ final class RazorpayCheckoutSession
             'Sec-Fetch-Dest: empty',
             'Sec-Fetch-Mode: cors',
             'Sec-Fetch-Site: same-origin',
-            'Priority: u=1, i',
-            'x-razorpay-trackid: ' . $trackId,
-            // Real Razorpay checkout.js sends x-session-token header alongside the URL param.
-            // The WAF validates both — sending only the URL param (no header) is a bot signal.
             'x-session-token: ' . ($this->tokens['session_token'] ?? ''),
         ];
     }
