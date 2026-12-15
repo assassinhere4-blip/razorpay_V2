@@ -312,30 +312,29 @@ final class RazorpayCheckoutSession
 
     public static function generateBrowserProfile(): array
     {
-        $chromeMajor = random_int(131, 148);
-        $chromeBuild = random_int(6000, 7999);
-        $winBuild    = random_int(19041, 26100);
+        // Pin to Chrome 136 so User-Agent and Client Hints match the Chrome 136
+        // BoringSSL TLS + HTTP/2 fingerprint emitted by curl-impersonate.
+        $chromeMajor = 136;
 
         $ua = sprintf(
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.%d.0 Safari/537.36',
-            $chromeMajor,
-            $chromeBuild
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/%d.0.0.0 Safari/537.36',
+            $chromeMajor
         );
 
         return [
-            'user_agent'       => $ua,
-            'sec_ch_ua'        => sprintf('"Chromium";v="%d", "Google Chrome";v="%d", "Not/A)Brand";v="99"', $chromeMajor, $chromeMajor),
-            'sec_ch_ua_mobile' => '?0',
+            'user_agent'         => $ua,
+            'sec_ch_ua'          => sprintf('"Chromium";v="%d", "Google Chrome";v="%d", "Not.A/Brand";v="99"', $chromeMajor, $chromeMajor),
+            'sec_ch_ua_mobile'   => '?0',
             'sec_ch_ua_platform' => '"Windows"',
-            'accept_language'  => 'en-US,en;q=0.9',
-            'platform'         => 'Win32',
-            'language'         => 'en-US',
-            'timezone_offset'  => '-330',
+            'accept_language'    => 'en-US,en;q=0.9',
+            'platform'           => 'Win32',
+            'language'           => 'en-US',
+            'timezone_offset'    => '-330',
             'hardware_concurrency' => (string) random_int(4, 16),
-            'device_memory'    => (string) [4, 8, 16][random_int(0, 2)],
-            'color_depth'      => (string) [24, 30, 32][random_int(0, 2)],
-            'screen_width'     => (string) [1366, 1440, 1536, 1920][random_int(0, 3)],
-            'screen_height'    => (string) [768, 900, 864, 1080][random_int(0, 3)],
+            'device_memory'      => (string) [4, 8, 16][random_int(0, 2)],
+            'color_depth'        => (string) [24, 30, 32][random_int(0, 2)],
+            'screen_width'       => (string) [1366, 1440, 1536, 1920][random_int(0, 3)],
+            'screen_height'      => (string) [768, 900, 864, 1080][random_int(0, 3)],
             'device_pixel_ratio' => (string) ([1, 1.25, 1.5, 2][random_int(0, 3)]),
         ];
     }
@@ -778,48 +777,53 @@ final class RazorpayCheckoutSession
 
     private function extractCheckoutJsTokens(string $js): void
     {
+        // Modern checkout.js uses backtick template literals:
+        //   var f={trafficEnv:`baseline`},p=`9d763f6a073ffc8dd857173691d0adf90fcae9d4`,m=49342394029
+        // Older builds used double quotes:
+        //   v=26589118452,b="prod",g="..."
         $patterns = [
-            'build_number' => '/,\s*v=(\d+),\s*b="prod(?:uction)?"/',
-            'commit_hash'  => '/b="prod(?:uction)?",\s*g="([a-f0-9]{40})"/',
-            'build_v1'     => '/build_v1:"([a-f0-9]{40})"/',
-            // checkout.js uses "prod" in minified builds, "production" in dev builds
-            'traffic_env'  => '/b="(prod(?:uction)?|sandbox|canary)"/',
+            'build_number' => '/(?:[a-z]=(\d{8,}),h=[`"\']https:\/\/api\.razorpay\.com|,\s*v=(\d+),\s*b="prod(?:uction)?")/',
+            'commit_hash'  => '/(?:p=[`"\']([a-f0-9]{40})[`"\']|b="prod(?:uction)?",\s*g="([a-f0-9]{40})")/',
+            'build_v1'     => '/build_v1:[`"\']([a-f0-9]{40})[`"\']/',
+            'traffic_env'  => '/(?:trafficEnv:[`"\'](prod(?:uction)?|baseline|sandbox|canary)[`"\']|b="(prod(?:uction)?|sandbox|canary)")/',
         ];
 
         foreach ($patterns as $key => $pattern) {
             if (preg_match($pattern, $js, $m)) {
-                $this->tokens[$key] = $m[1];
-                $this->logToken($key, $m[1]);
+                $val = '';
+                for ($i = 1, $n = count($m); $i < $n; $i++) {
+                    if ($m[$i] !== '') {
+                        $val = $m[$i];
+                        break;
+                    }
+                }
+                if ($val !== '') {
+                    $this->tokens[$key] = $val;
+                    $this->logToken($key, $val);
+                }
             }
         }
 
-        // Broader fallback patterns for build_number if primary regex missed
-        if (empty($this->tokens['build_number'])) {
-            // Try: v=DIGITS anywhere near "prod" or in variable assignment
-            if (preg_match('/v\s*=\s*(\d{8,})/', $js, $m)) {
-                $this->tokens['build_number'] = $m[1];
-                $this->logToken('build_number (fallback)', $m[1]);
-            }
+        if (empty($this->tokens['build_number']) && preg_match('/(?:m|v)\s*=\s*(\d{8,})/', $js, $m)) {
+            $this->tokens['build_number'] = $m[1];
+            $this->logToken('build_number (fallback)', $m[1]);
         }
 
-        if (empty($this->tokens['commit_hash']) && preg_match('/g="([a-f0-9]{40})"/', $js, $m)) {
+        if (empty($this->tokens['commit_hash']) && preg_match('/[`"\']([a-f0-9]{40})[`"\']/', $js, $m)) {
             $this->tokens['commit_hash'] = $m[1];
-            $this->logToken('commit_hash', $m[1]);
+            $this->logToken('commit_hash (fallback)', $m[1]);
         }
 
-        // Fallback commit_hash so build= param is never empty in checkout/public URL
         if (empty($this->tokens['commit_hash'])) {
-            $this->tokens['commit_hash'] = $this->tokens['build_v1'] ?? 'da4ee3f43a28ad81dba8ed06daf899a4520c691f';
-            $this->logToken('commit_hash (fallback)', $this->tokens['commit_hash']);
+            $this->tokens['commit_hash'] = $this->tokens['build_v1'] ?? '9d763f6a073ffc8dd857173691d0adf90fcae9d4';
+            $this->logToken('commit_hash (default)', $this->tokens['commit_hash']);
         }
 
         if (empty($this->tokens['build_v1'])) {
-            $this->tokens['build_v1'] = 'da4ee3f43a28ad81dba8ed06daf899a4520c691f';
-            $this->logToken('build_v1 (fallback)', $this->tokens['build_v1']);
+            $this->tokens['build_v1'] = $this->tokens['commit_hash'];
         }
 
         if (empty($this->tokens['traffic_env'])) {
-            // checkout.js live builds use 'prod' (minified). Fallback to 'prod' for live sites.
             $this->tokens['traffic_env'] = $this->trafficEnvOverride ?? 'prod';
         }
     }
@@ -898,19 +902,12 @@ final class RazorpayCheckoutSession
 
         // Real Chrome payment create URL: ?session_token=...&keyless_header=...
         // session_token goes in BOTH the URL query AND the x-session-token header.
-        // Real browser trace confirms: no x_entity_id in URL for payment create.
         // checkoutAuthQuery() returns: session_token + keyless_header (+ key_id if present)
-        $url              = self::PAYMENT_CREATE . '?' . $this->checkoutAuthQuery();
+        $url               = self::PAYMENT_CREATE . '?' . $this->checkoutAuthQuery();
         $includeCheckoutId = false;
-        $body             = $this->buildPaymentCreateBody($includeCheckoutId);
+        $body              = $this->buildPaymentCreateBody($includeCheckoutId);
 
-        $response = $this->request(
-            'POST',
-            $url,
-            $this->checkoutApiFormHeaders(),
-            $body,
-            false
-        );
+        $response = $this->request('POST', $url, $this->checkoutApiFormHeaders(), $body, false);
 
         if ($this->lastHttpCode >= 400
             && self::paymentCreateNeedsCheckoutId($response)
@@ -918,15 +915,8 @@ final class RazorpayCheckoutSession
             $this->log('  retry payment create with checkout_id');
             $includeCheckoutId = true;
             $body = $this->buildPaymentCreateBody($includeCheckoutId);
-            $response = $this->request(
-                'POST',
-                $url,
-                $this->checkoutApiFormHeaders(),
-                $body,
-                false
-            );
+            $response = $this->request('POST', $url, $this->checkoutApiFormHeaders(), $body, false);
         }
-
         // No retry loop — SERVER_ERROR on payment create is caused by bad request fields,
         // not transient issues. Retrying wastes 10+ seconds and always fails the same way.
         // The fix is sending correct fields (no empty key_id, no empty shield_context).
@@ -1487,6 +1477,10 @@ final class RazorpayCheckoutSession
                     $hdrs = $this->tokens['create_sent_headers'] ?? '';
                     if (preg_match('/\r\nCookie:\s*([^\r\n]+)/i', $hdrs, $m)) {
                         return substr_count(trim($m[1]), ';') + 1;
+                    }
+                    if (is_file($this->cookieJar)) {
+                        $lines = file($this->cookieJar, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+                        return count(array_filter($lines, static fn (string $l): bool => !str_starts_with(trim($l), '#') || str_starts_with(trim($l), '#HttpOnly_')));
                     }
                     return 0;
                 })(),
@@ -2087,7 +2081,6 @@ final class RazorpayCheckoutSession
     {
         $headers = [
             'Accept: */*',
-            'Content-type: application/json',
             'Referer: ' . $this->checkoutPublicUrl(true),
             'Sec-Fetch-Dest: empty',
             'Sec-Fetch-Mode: cors',
@@ -2097,9 +2090,8 @@ final class RazorpayCheckoutSession
         ];
 
         if ($withOrigin) {
+            $headers[] = 'Content-type: application/json';
             $headers[] = 'Origin: https://api.razorpay.com';
-        } else {
-            $headers[] = 'Content-type: application/x-www-form-urlencoded';
         }
 
         return $this->baseHeaders($headers);
@@ -2117,6 +2109,157 @@ final class RazorpayCheckoutSession
         return $this->request($method, $url, $headers, json_encode($payload, JSON_THROW_ON_ERROR));
     }
 
+    /**
+     * Find the standalone BoringSSL curl-impersonate binary path, or null if absent.
+     * Using the raw binary directly avoids wrapper script headers conflicting with API XHR headers.
+     */
+    private static function chromeCurlBin(): ?string
+    {
+        foreach ([
+            '/opt/curl-impersonate/curl-impersonate',
+            '/usr/local/bin/curl-impersonate',
+        ] as $path) {
+            if (is_executable($path)) {
+                return $path;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Execute any HTTP request via BoringSSL curl-impersonate using Chrome 136 TLS + H2 fingerprint.
+     * Keeps one consistent TLS/H2 fingerprint across Steps 1-11 instead of mixing OpenSSL and BoringSSL.
+     * Returns [http_code, response_body] or null if binary missing or transport execution failed.
+     *
+     * @param array<string> $headers
+     * @return array{int, string}|null
+     */
+    private function requestViaChromeImpersonate(
+        string $method,
+        string $url,
+        array $headers,
+        ?string $body
+    ): ?array {
+        $bin = self::chromeCurlBin();
+        if ($bin === null) {
+            return null;
+        }
+
+        $tag     = bin2hex(random_bytes(4));
+        $tmpDir  = sys_get_temp_dir();
+        $tmpBody = $tmpDir . '/rzp_body_' . $tag . '.bin';
+        $tmpResp = $tmpDir . '/rzp_resp_' . $tag . '.bin';
+        $tmpErr  = $tmpDir . '/rzp_err_' . $tag . '.log';
+
+        try {
+            $args = [
+                escapeshellarg($bin),
+                '-s',
+                '-S',
+                '-L',
+                '--max-redirs', '5',
+                '--max-time', '60',
+                '--connect-timeout', '15',
+                '-X', escapeshellarg($method),
+                // Chrome 136 BoringSSL TLS ClientHello + HTTP/2 frame parameters (from lexiforest v2.4.2 curl_chrome136)
+                '--ciphers', escapeshellarg('TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA'),
+                '--curves', escapeshellarg('X25519MLKEM768:X25519:P-256:P-384'),
+                '--http2',
+                '--http2-settings', escapeshellarg('1:65536;2:0;4:6291456;6:262144'),
+                '--http2-window-update', '15663105',
+                '--http2-stream-weight', '256',
+                '--http2-stream-exclusive', '1',
+                '--compressed',
+                '--ech', 'true',
+                '--tlsv1.2',
+                '--alps',
+                '--tls-permute-extensions',
+                '--cert-compression', 'brotli',
+                '--tls-grease',
+                '--tls-use-new-alps-codepoint',
+                '--tls-signed-cert-timestamps',
+                '--split-cookies',
+                '-b', escapeshellarg($this->cookieJar),
+                '-c', escapeshellarg($this->cookieJar),
+                '-o', escapeshellarg($tmpResp),
+                '-w', escapeshellarg('%{http_code}|%{http_version}'),
+            ];
+
+            $hasAcceptEncoding = false;
+            foreach ($headers as $h) {
+                if (stripos($h, 'Accept-Encoding:') === 0) {
+                    $hasAcceptEncoding = true;
+                }
+                $args[] = '-H';
+                $args[] = escapeshellarg($h);
+            }
+            if (!$hasAcceptEncoding) {
+                $args[] = '-H';
+                $args[] = escapeshellarg('Accept-Encoding: gzip, deflate, br, zstd');
+            }
+
+            if ($body !== null) {
+                if ($body === '') {
+                    $args[] = '--data-raw';
+                    $args[] = escapeshellarg('');
+                } else {
+                    file_put_contents($tmpBody, $body);
+                    $args[] = '--data-binary';
+                    $args[] = '@' . escapeshellarg($tmpBody);
+                }
+            }
+
+            if ($this->proxy !== null && $this->shouldUseProxyForUrl($url)) {
+                $proxyUrl = sprintf('http://%s:%d', $this->proxy['host'], $this->proxy['port']);
+                $args[] = '--proxy';
+                $args[] = escapeshellarg($proxyUrl);
+                if ($this->proxy['user'] !== '') {
+                    $args[] = '--proxy-user';
+                    $args[] = escapeshellarg($this->proxy['user'] . ':' . $this->proxy['pass']);
+                }
+                if (str_starts_with($url, 'https://')) {
+                    $args[] = '-k';
+                }
+            }
+
+            $args[] = escapeshellarg($url);
+            $cmd = implode(' ', $args) . ' 2>' . escapeshellarg($tmpErr);
+
+            $meta = shell_exec($cmd);
+            $resp = is_file($tmpResp) ? (string) file_get_contents($tmpResp) : '';
+            $errLog = is_file($tmpErr) ? trim((string) file_get_contents($tmpErr)) : '';
+
+            $httpCode = 0;
+            $httpVer  = '2';
+            if ($meta !== null && preg_match('/(\d{3})\|([^\s]*)/', trim($meta), $m)) {
+                $httpCode = (int) $m[1];
+                $httpVer  = $m[2] !== '' ? $m[2] : '2';
+            }
+
+            if ($httpCode === 0) {
+                $this->log('  curl-impersonate failed (code=0): ' . substr($errLog, 0, 150) . ' — falling back to libcurl');
+                return null;
+            }
+
+            if (str_contains($url, '/payments/create/ajax')) {
+                $this->tokens['create_sent_headers'] = '[curl-impersonate:chrome136] ' . implode(' | ', $headers);
+                $this->tokens['create_http_version'] = $httpVer;
+                $this->tokens['create_tls_version']  = 'boringssl:chrome136:h' . $httpVer;
+                if ($body !== null) {
+                    parse_str($body, $bodyParsed);
+                    $this->tokens['create_body_keys'] = implode(',', array_keys($bodyParsed));
+                    $this->tokens['create_body_len']  = strlen($body);
+                }
+            }
+
+            return [$httpCode, $resp];
+        } finally {
+            @unlink($tmpBody);
+            @unlink($tmpResp);
+            @unlink($tmpErr);
+        }
+    }
+
     private function request(
         string $method,
         string $url,
@@ -2124,6 +2267,22 @@ final class RazorpayCheckoutSession
         ?string $body = null,
         bool $throwOnHttpError = true
     ): string {
+        $impersonated = $this->requestViaChromeImpersonate($method, $url, $headers, $body);
+        if ($impersonated !== null) {
+            [$code, $response] = $impersonated;
+            $this->lastHttpCode = $code;
+            $this->log('HTTP ' . $code . ' [chrome136] <- ' . $this->shortUrl($url) . ' (' . strlen($response) . ' bytes)');
+
+            if ($throwOnHttpError && $code >= 400) {
+                if ($code === 403) {
+                    throw new RuntimeException("HTTP 403 WAF Blocked for {$url} — change proxy");
+                }
+                throw new RuntimeException("HTTP {$code} for {$url}: " . substr($response, 0, 500));
+            }
+
+            return $response;
+        }
+
         $ch = curl_init();
         $opts = [
             CURLOPT_URL            => $url,
@@ -2279,11 +2438,10 @@ final class RazorpayCheckoutSession
     {
         $p = $this->profile;
 
-        // Note: Accept-Encoding is set via CURLOPT_ENCODING in request() with Chrome order
-        // (gzip, deflate, br, zstd). NOT added here to avoid duplicate header.
+        // Connection header is omitted intentionally: HTTP/2 forbids Connection: keep-alive (RFC 9113).
+        // Accept-Encoding is injected by CURLOPT_ENCODING / curl-impersonate --compressed.
         return array_merge($extra, [
             'Accept-Language: ' . $p['accept_language'],
-            'Connection: keep-alive',
             'User-Agent: ' . $p['user_agent'],
             'sec-ch-ua: ' . $p['sec_ch_ua'],
             'sec-ch-ua-mobile: ' . $p['sec_ch_ua_mobile'],
