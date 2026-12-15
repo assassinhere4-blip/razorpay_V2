@@ -1167,6 +1167,19 @@ final class RazorpayCheckoutSession
             ];
         }
 
+        $publicReason = strtolower((string) ($payload['error']['metadata']['public_reason'] ?? ''));
+        if ($httpCode === 400 && (
+            $publicReason === 'invalid_card_details'
+            || str_contains($desc, 'expiry is invalid')
+        )) {
+            $rawDesc = trim((string) ($payload['error']['description'] ?? ''));
+            return [
+                'status'  => 'dead',
+                'message' => $rawDesc !== '' ? $rawDesc : 'Invalid Card Details',
+                'reason'  => 'invalid_card_details',
+            ];
+        }
+
         // HTTP 500 + server_error reason = Razorpay server down (all retries done)
         if ($httpCode === 500 && $reason === 'server_error') {
             return [
